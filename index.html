@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Qorli Ludo</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
-<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js"></script>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@700;800&family=Manrope:wght@500;700;800&display=swap">
 <style>
 /* Tartib: ikki profil tepada, yogʻoch ramkali qorli taxta, ikki profil pastda, menyu. Bitta tungi qish koʻrinishi. */
@@ -132,11 +132,14 @@ nav button[aria-current="page"]{color:var(--ink);background:var(--card)}
   <section class="view" data-view="lobby">
     <div class="card">
       <h2>Yangi oʻyin</h2>
-      <h3>Oʻyinchilar soni</h3><div class="row" data-opt="count"><button data-v="2">2</button><button data-v="3">3</button><button data-v="4">4</button></div>
       <h3>Rejim</h3>
       <div class="row" data-opt="rivals">
         <button data-v="online">🌐 Doʻstlar bilan (onlayn)</button>
         <button data-v="bot">🤖 Botlar bilan</button>
+      </div>
+      <div id="countWrap" hidden>
+        <h3 style="margin-bottom:8px">Botlar bilan oʻyinchilar soni</h3>
+        <div class="row" data-opt="count"><button data-v="2">2</button><button data-v="3">3</button><button data-v="4">4</button></div>
       </div>
       <h3>Tur</h3><div class="row" data-opt="mode"><button data-v="normal">Oddiy</button><button data-v="tournament">Turnir</button></div>
       <button class="primary" id="startBtn">Xona ochish</button>
@@ -147,7 +150,7 @@ nav button[aria-current="page"]{color:var(--ink);background:var(--card)}
         <input type="text" id="joinCodeInput" maxlength="6" placeholder="KOD (masalan: K7M2P)">
         <button id="joinCodeBtn">Kirish</button>
       </div>
-      <p>Doʻstingiz yuborgan 5 belgili xona kodini kiriting yoki taklif havolasini bosing.</p>
+      <p>Doʻstingiz yuborgan 5 belgili xona kodini kiriting yoki taklif havolasini bosing (2–4 kishi qoʻshilishi mumkin).</p>
     </div>
     <div class="card"><h3>Qoidalar</h3><p>⏱️ Har bir yurish uchun <b>10 soniya</b> beriladi.<br>❤️ Har oʻyinchida <b>3 ta jon</b> bor — vaqt tugasa 1 jon ketadi, 3 marta tashlamasa oʻyindan chiqadi.<br>★ Himoya: qor bolani urib boʻlmaydi. ∅: keyingi tashlash oʻtadi.</p></div>
   </section>
@@ -249,9 +252,10 @@ nav button[aria-current="page"]{color:var(--ink);background:var(--card)}
 
 <script>
 /* ===== Sozlash ===== */
-const CREATOR_ID = 7330091077; // creator_admin Telegram ID
+const CREATOR_ID = 7330091077;
 const TURN_SEC = 10;
 const MAX_LIVES = 3;
+const BROKER_URL = 'wss://broker.emqx.io:8084/mqtt';
 let SPEED = 1;
 
 /* ===== Qoidalar ===== */
@@ -261,7 +265,7 @@ const HOME = [[1,2,3,4,5].map(x=>[x,7]),[1,2,3,4,5].map(y=>[7,y]),[13,12,11,10,9
 const START = [0,13,26,39];
 const SAFE = [0,8,13,21,26,34,39,47];
 const ALL = [1,2,3,4,5,6];
-const TRAP = [4,17,30,43]; // ∅ kataklari
+const TRAP = [4,17,30,43];
 const urlParams = new URLSearchParams(location.search);
 const botName = urlParams.get('bot') || '';
 const BOT_LINK = /^\w{5,32}$/.test(botName) ? `https://t.me/${botName}` : '';
@@ -474,107 +478,118 @@ function drawSeats(){
   });
 }
 
-/* ===== Onlayn xona (PeerJS) ===== */
-const PEER_CFG={config:{iceServers:[{urls:'stun:stun.l.google.com:19302'},{urls:'stun:stun1.l.google.com:19302'},{urls:'stun:global.stun.twilio.com:3478'}]}};
-const NET={peer:null,isHost:false,code:'',conns:[],hostConn:null,players:[],mySlot:0,max:4,mode:'normal',timer:null};
+/* ===== Onlayn xona (MQTT over WSS) ===== */
+const NET={client:null,isHost:false,code:'',myId:'',players:[],mySlot:0,max:4,mode:'normal',helloTimer:null,failTimer:null};
 function genCode(){const ch='ABCDEFGHJKLMNPQRSTUVWXYZ23456789';let s='';for(let i=0;i<5;i++)s+=ch[rand(ch.length)];return s}
-function netClose(){
-  clearTimeout(NET.timer);
-  try{NET.conns.forEach(c=>c.close())}catch{}
-  try{NET.hostConn?.close()}catch{}
-  try{NET.peer?.destroy()}catch{}
-  NET.peer=null;NET.conns=[];NET.hostConn=null;NET.players=[];NET.code='';
+const topic=p=>`qorli_ludo_v1/${NET.code}/${p}`;
+function netClose(notifyHostClose=false){
+  clearInterval(NET.helloTimer);clearTimeout(NET.failTimer);
+  if(notifyHostClose&&NET.isHost&&NET.client?.connected){try{NET.client.publish(topic('all'),JSON.stringify({t:'closed'}))}catch{}}
+  try{NET.client?.end(true)}catch{}
+  NET.client=null;NET.players=[];NET.code='';
 }
-function netSend(msg){try{NET.hostConn?.open&&NET.hostConn.send(msg)}catch{}}
-function netBroadcast(msg,exceptConn=null){NET.conns.forEach(c=>{if(c!==exceptConn&&c.open)try{c.send(msg)}catch{}})}
+function netSend(msg){
+  if(!NET.client?.connected) return;
+  try{NET.client.publish(topic('host'),JSON.stringify({...msg,id:NET.myId}))}catch{}
+}
+function netBroadcast(msg){
+  if(!NET.client?.connected) return;
+  try{NET.client.publish(topic('all'),JSON.stringify(msg))}catch{}
+}
+function netTo(id,msg){
+  if(!NET.client?.connected) return;
+  try{NET.client.publish(topic(`p/${id}`),JSON.stringify(msg))}catch{}
+}
 function renderRoom(){
   $('#roomCode').textContent=NET.code;
   $('#roomPlayers').innerHTML=NET.players.map((p,i)=>`<div class="pitem"><img src="${p.photo}" alt=""><b>${p.name}</b><span>${i===0?'Mezbon':'Oʻyinchi'}</span></div>`).join('');
   $('#roomStartBtn').hidden=!NET.isHost;
   $('#roomStartBtn').disabled=NET.players.length<2;
   $('#roomStatus').textContent=NET.isHost
-    ? (NET.players.length<2?'Doʻstlar ulanishi kutilmoqda...':`${NET.players.length}/${NET.max} oʻyinchi tayyor!`)
-    : 'Mezbon oʻyinni boshlashini kuting...';
+    ? (NET.players.length<2?'Doʻstlar ulanishi kutilmoqda (2–4 kishi)...':`${NET.players.length}/4 oʻyinchi tayyor!`)
+    : 'Xonaga ulandingiz! Mezbon oʻyinni boshlashini kuting...';
 }
 function openHostRoom(){
-  if(typeof Peer==='undefined') return toast('Onlayn rejim uchun internet kerak');
+  if(typeof mqtt==='undefined') return toast('Onlayn rejim uchun internet kerak');
   netClose();
-  NET.isHost=true;NET.code=genCode();NET.max=opts.count;NET.mode=opts.mode;
-  NET.players=[{peerId:'HOST',name:myName(),photo:myPhoto(prefs.fav),fav:prefs.fav,die:prefs.die}];
+  NET.isHost=true;NET.code=genCode();NET.max=4;NET.mode=opts.mode;NET.myId='HOST';
+  NET.players=[{id:'HOST',name:myName(),photo:myPhoto(prefs.fav),fav:prefs.fav,die:prefs.die}];
   go('room');renderRoom();$('#roomStatus').textContent='Xona ochilmoqda...';
-  const peer=new Peer('qorli-ludo-room-'+NET.code,PEER_CFG);
-  NET.peer=peer;
-  peer.on('open',()=>renderRoom());
-  peer.on('error',err=>{
-    if(err.type==='unavailable-id'){openHostRoom();return}
-    toast('Ulanish xatosi: '+err.type);
+  const c=mqtt.connect(BROKER_URL,{clean:true,reconnectPeriod:1500,connectTimeout:10000});
+  NET.client=c;
+  c.on('connect',()=>{
+    c.subscribe(topic('host'));
+    renderRoom();
   });
-  peer.on('connection',conn=>{
-    conn.on('data',data=>onHostData(conn,data));
-    conn.on('close',()=>{
-      NET.conns=NET.conns.filter(c=>c!==conn);
-      if(!G){NET.players=NET.players.filter(p=>p.peerId!==conn.peer);renderRoom();netBroadcast({t:'room',players:NET.players.map(({name,photo})=>({name,photo})),max:NET.max,mode:NET.mode})}
-      else{toast('Oʻyinchi xonadan chiqdi')}
-    });
+  c.on('message',(_,buf)=>{
+    try{onHostData(JSON.parse(buf.toString()))}catch{}
   });
+  c.on('error',()=>toast('Serverga ulanishda xatolik'));
 }
 function joinOnlineRoom(code){
   code=(code||'').trim().toUpperCase().replace(/[^A-Z0-9]/g,'');
   if(code.length<4) return toast('Xona kodini toʻgʻri kiriting');
-  if(typeof Peer==='undefined') return toast('Onlayn rejim uchun internet kerak');
+  if(typeof mqtt==='undefined') return toast('Onlayn rejim uchun internet kerak');
   netClose();
-  NET.isHost=false;NET.code=code;NET.players=[];
+  NET.isHost=false;NET.code=code;NET.myId='G'+genCode()+rand(999);NET.players=[];
   go('room');$('#roomCode').textContent=code;$('#roomPlayers').innerHTML='';
   $('#roomStartBtn').hidden=true;$('#roomStatus').textContent='Xonaga ulanmoqda...';
-  const peer=new Peer(PEER_CFG);
-  NET.peer=peer;
-  NET.timer=setTimeout(()=>{if(!NET.hostConn?.open){toast('Xona topilmadi yoki vaqt tugadi');netClose();go('lobby')}},14000);
-  peer.on('open',()=>{
-    const conn=peer.connect('qorli-ludo-room-'+code,{reliable:true});
-    NET.hostConn=conn;
-    conn.on('open',()=>{
-      clearTimeout(NET.timer);
-      conn.send({t:'hello',name:myName(),photo:myPhoto(prefs.fav),fav:prefs.fav,die:prefs.die});
-    });
-    conn.on('data',data=>onGuestData(data));
-    conn.on('close',()=>{
-      clearTimeout(NET.timer);
-      if(G&&!G.over){toast('Mezbon bilan aloqa uzildi');leave()}
-      else if(!G){toast('Xona yopildi');netClose();go('lobby')}
-    });
-    conn.on('error',()=>{clearTimeout(NET.timer);toast('Xonaga ulanib boʻlmadi');netClose();go('lobby')});
+  const c=mqtt.connect(BROKER_URL,{clean:true,reconnectPeriod:1500,connectTimeout:10000});
+  NET.client=c;
+  let joined=false;
+  NET.failTimer=setTimeout(()=>{if(!joined){toast('Xona topilmadi yoki mezbon chiqib ketgan');netClose();go('lobby')}},18000);
+  const sendHello=()=>netSend({t:'hello',name:myName(),photo:myPhoto(prefs.fav),fav:prefs.fav,die:prefs.die});
+  c.on('connect',()=>{
+    c.subscribe([topic('all'),topic(`p/${NET.myId}`)]);
+    sendHello();
+    clearInterval(NET.helloTimer);
+    NET.helloTimer=setInterval(()=>{if(!joined)sendHello();else clearInterval(NET.helloTimer)},2000);
   });
-  peer.on('error',()=>{clearTimeout(NET.timer);toast('Xona topilmadi');netClose();go('lobby')});
+  c.on('message',(_,buf)=>{
+    try{
+      const d=JSON.parse(buf.toString());
+      if(d.t==='room'||d.t==='start'){joined=true;clearInterval(NET.helloTimer);clearTimeout(NET.failTimer)}
+      onGuestData(d);
+    }catch{}
+  });
+  c.on('error',()=>{clearInterval(NET.helloTimer);clearTimeout(NET.failTimer);toast('Serverga ulanib boʻlmadi');netClose();go('lobby')});
 }
-function onHostData(conn,d){
+function onHostData(d){
   if(!d||typeof d!=='object') return;
   if(d.t==='hello'){
-    if(G||NET.players.length>=NET.max){conn.send({t:'full'});setTimeout(()=>conn.close(),300);return}
-    NET.conns.push(conn);
-    NET.players.push({peerId:conn.peer,name:String(d.name||'Doʻst').slice(0,16),photo:d.photo||avatar(NET.players.length%4),fav:+d.fav||0,die:+d.die||0});
+    const exists=NET.players.find(p=>p.id===d.id);
+    if(exists){
+      if(!G) netTo(d.id,{t:'room',players:NET.players.map(({name,photo})=>({name,photo})),mode:NET.mode});
+      return;
+    }
+    if(G||NET.players.length>=4){netTo(d.id,{t:'full'});return}
+    NET.players.push({id:d.id,name:String(d.name||'Doʻst').slice(0,16),photo:d.photo||avatar(NET.players.length%4),fav:+d.fav||0,die:+d.die||0});
     renderRoom();
-    netBroadcast({t:'room',players:NET.players.map(({name,photo})=>({name,photo})),max:NET.max,mode:NET.mode});
+    netBroadcast({t:'room',players:NET.players.map(({name,photo})=>({name,photo})),mode:NET.mode});
     return;
   }
   if(!G||G.over) return;
   const pl=cur();
   if(pl.out) return;
-  if(d.t==='roll'&&pl.peerId===conn.peer) roll();
-  else if(d.t==='pick'&&pl.peerId===conn.peer) pick(pl,+d.i);
+  if(d.t==='roll'&&pl.id===d.id) roll();
+  else if(d.t==='pick'&&pl.id===d.id) pick(pl,+d.i);
   else if(d.t==='react'){
-    const fromIdx=G.players.findIndex(p=>p.peerId===conn.peer);
+    const fromIdx=G.players.findIndex(p=>p.id===d.id);
     const toIdx=+d.to;
     if(fromIdx>=0&&G.players[toIdx]&&fromIdx!==toIdx) send(+d.r,G.players[fromIdx],G.players[toIdx]);
   }
 }
 function onGuestData(d){
   if(!d||typeof d!=='object') return;
-  if(d.t==='full'){toast('Xona toʻlgan yoki oʻyin boshlangan');netClose();go('lobby');return}
-  if(d.t==='room'){NET.players=d.players;NET.max=d.max;NET.mode=d.mode;renderRoom();return}
+  if(d.t==='closed'){toast('Mezbon xonani yopdi');if(G)leave();else{netClose();go('lobby')}return}
+  if(d.t==='full'){clearInterval(NET.helloTimer);clearTimeout(NET.failTimer);toast('Xona toʻlgan yoki oʻyin boshlangan');netClose();go('lobby');return}
+  if(d.t==='room'){NET.players=d.players;NET.mode=d.mode;renderRoom();return}
   if(d.t==='start'){
+    const slot=d.players.findIndex(p=>p.id===NET.myId);
+    if(slot<0) return;
     playing=true;clearTurnTimer();
-    G={id:++gameNo,isHost:false,online:true,mySlot:d.mySlot,mode:d.mode,turn:0,busy:false,value:null,over:false,test:false,
-      players:d.players.map((p,k)=>({color:p.color,me:k===d.mySlot,bot:false,name:p.name,photo:p.photo,die:p.die||0,tokens:[-1,-1,-1,-1],dry:0,spin:0,skip:0,lives:MAX_LIVES,out:false,els:[]}))};
+    G={id:++gameNo,isHost:false,online:true,mySlot:slot,mode:d.mode,turn:0,busy:false,value:null,over:false,test:false,
+      players:d.players.map((p,k)=>({color:p.color,me:k===slot,bot:false,id:p.id,name:p.name,photo:p.photo,die:p.die||0,tokens:[-1,-1,-1,-1],dry:0,spin:0,skip:0,lives:MAX_LIVES,out:false,els:[]}))};
     drawBoard();
     G.players.forEach(pl=>pl.tokens.forEach((_,i)=>{const e=tokenEl(pl,i);pl.els[i]=e;$('#toks').appendChild(e)}));
     drawSeats();place();sortToks();$('#rpanel').hidden=true;$('#endSheet').hidden=true;
@@ -634,11 +649,11 @@ function newGame(fromRoom=false){
   if(fromRoom){
     const n=NET.players.length;
     const colors=n===2?[me,(me+2)%4]:Array.from({length:n},(_,k)=>(me+k)%4);
-    playersData=NET.players.map((rp,k)=>({color:colors[k],me:k===0,bot:false,peerId:rp.peerId,name:rp.name,photo:rp.photo,die:rp.die||0}));
+    playersData=NET.players.map((rp,k)=>({color:colors[k],me:k===0,bot:false,id:rp.id,name:rp.name,photo:rp.photo,die:rp.die||0}));
   }else{
-    const n=opts.count, bots=opts.rivals==='bot';
+    const n=opts.count;
     const colors=n===2?[me,(me+2)%4]:Array.from({length:n},(_,k)=>(me+k)%4);
-    playersData=colors.map((color,k)=>({color,me:k===0,bot:bots&&k>0,peerId:'LOCAL',name:k===0?myName():bots?NAMES[color]+' bot':NAMES[color],photo:k===0?myPhoto(color):avatar(color),die:k===0?prefs.die:0}));
+    playersData=colors.map((color,k)=>({color,me:k===0,bot:k>0,id:'LOCAL',name:k===0?myName():NAMES[color]+' bot',photo:k===0?myPhoto(color):avatar(color),die:k===0?prefs.die:0}));
   }
   G={id:++gameNo,isHost:true,online:fromRoom,mySlot:0,mode:fromRoom?NET.mode:opts.mode,turn:0,busy:false,value:null,over:false,test:false,
      players:playersData.map(p=>({...p,tokens:[-1,-1,-1,-1],dry:0,spin:0,skip:0,lives:MAX_LIVES,out:false,els:[]}))};
@@ -646,10 +661,7 @@ function newGame(fromRoom=false){
   G.players.forEach(pl=>pl.tokens.forEach((_,i)=>{const e=tokenEl(pl,i);pl.els[i]=e;$('#toks').appendChild(e)}));
   drawSeats();checkTest();place();sortToks();$('#rpanel').hidden=true;$('#endSheet').hidden=true;
   if(fromRoom){
-    NET.conns.forEach(conn=>{
-      const slot=NET.players.findIndex(p=>p.peerId===conn.peer);
-      if(slot>0) conn.send({t:'start',mySlot:slot,mode:G.mode,players:G.players.map(p=>({color:p.color,name:p.name,photo:p.photo,die:p.die}))});
-    });
+    netBroadcast({t:'start',mode:G.mode,players:G.players.map(p=>({id:p.id,color:p.color,name:p.name,photo:p.photo,die:p.die}))});
   }
   say('Zaringizni bosing','6 tushsa, qor bola uyidan chiqadi.');
   refresh();startTurnTimer(TURN_SEC);
@@ -888,6 +900,7 @@ $('#vipTest').onclick=()=>{vipTest=!vipTest;drawSettings()};
 
 function drawOpts(){
   $$('[data-opt]').forEach(r=>[...r.children].forEach(b=>b.setAttribute('aria-pressed',String(opts[r.dataset.opt])===b.dataset.v)));
+  $('#countWrap').hidden=opts.rivals==='online';
   $('#startBtn').textContent=opts.rivals==='online'?'Xona ochish':'Boshlash';
 }
 $$('[data-opt]').forEach(r=>r.onclick=e=>{const v=e.target.dataset.v;if(!v)return;opts[r.dataset.opt]=r.dataset.opt==='count'?+v:v;drawOpts()});
@@ -898,12 +911,12 @@ function start(){
 function leave(){
   clearTurnTimer();
   playing=false;const wasOnline=G?.online;G=null;closeReacts();$('#endSheet').hidden=true;checkTest();
-  if(wasOnline) netClose();
+  if(wasOnline) netClose(true);
   go('lobby');
 }
 function invite(){
   const code=NET.code;
-  const link=BOT_LINK?(code?`${BOT_LINK}?start=room_${code}`:BOT_LINK):(code?`${location.origin}${location.pathname}?room=${code}`:location.href);
+  const link=BOT_LINK?(code?`${BOT_LINK}?startapp=room_${code}`:BOT_LINK):(code?`${location.origin}${location.pathname}?room=${code}`:location.href);
   const msg=code?`Qorli Ludo oʻynaymiz! Xona kodi: ${code}`:'Qorli Ludo oʻynaymiz!';
   const share=`https://t.me/share/url?url=${encodeURIComponent(link)}&text=${encodeURIComponent(msg)}`;
   if(tg?.openTelegramLink) tg.openTelegramLink(share);
@@ -921,7 +934,7 @@ $('#againBtn').onclick=()=>{if(G?.online&&G.isHost){$('#endSheet').hidden=true;n
 $('#homeBtn').onclick=leave;
 $('#inviteBtn').onclick=$('#roomInviteBtn').onclick=invite;
 $('#roomStartBtn').onclick=()=>{if(NET.isHost&&NET.players.length>=2){playing=true;newGame(true);go('game')}};
-$('#roomLeaveBtn').onclick=()=>{netClose();go('lobby')};
+$('#roomLeaveBtn').onclick=()=>{netClose(true);go('lobby')};
 $('#copyCodeBtn').onclick=()=>{if(navigator.clipboard)navigator.clipboard.writeText(NET.code).then(()=>toast('Kod nusxalandi: '+NET.code));else toast('Xona kodi: '+NET.code)};
 $('#joinCodeBtn').onclick=()=>joinOnlineRoom($('#joinCodeInput').value);
 $('#gearBtn').onclick=()=>go('settings');
@@ -933,7 +946,8 @@ $('#exitBtn').onclick=e=>{const b=e.currentTarget;
 if(tg){tg.ready();tg.expand();
   try{tg.disableVerticalSwipes?.();tg.setHeaderColor?.('#0f1424');tg.setBackgroundColor?.('#0f1424')}catch{}}
 drawOpts();drawSettings();showStats();drawMe();
-const startRoom=urlParams.get('room');
+const rawStart=urlParams.get('room')||tg?.initDataUnsafe?.start_param||'';
+const startRoom=rawStart.startsWith('room_')?rawStart.slice(5):rawStart;
 if(startRoom) joinOnlineRoom(startRoom);
 else go('lobby');
 </script>
